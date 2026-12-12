@@ -14,8 +14,10 @@
         <small style="color: gray;">
             Kindly provide your passcode to access this terminal instance
         </small>
-        <input type="password" placeholder="Enter terminal passcode" id="passkey-input"
-            style="font-size: 16px; padding: 7px 10px; margin-top: 15px; width: 75vw; max-width: 400px;" />
+        <form id="passkey-form">
+            <input type="password" placeholder="Enter terminal passcode" id="passkey-input"
+                style="font-size: 16px; padding: 7px 10px; margin-top: 15px; width: 75vw; max-width: 400px;" />
+        </form>
 
         <button style="padding: 10px 25px; cursor: pointer;margin-top: 20px;" id="submit-btn">
             Login
@@ -27,20 +29,69 @@
     let isLoading = false;
     const submitBtn = document.getElementById('submit-btn');
 
-    submitBtn.onclick = async () => {
+    const fetchRequest = (endpoint, body) =>
+        fetch(`${location.origin}/${endpoint}`, body ? {
+            headers: { 'content-type': 'application/json' },
+            method: 'POST',
+            body: JSON.stringify(body)
+        } : undefined).then(async response => {
+            if (response.status !== 200) throw (await response.text());
+            return response;
+        });
+
+    let encryptionInitPromise;
+
+    const onFormSubmitted = async () => {
         if (isLoading) return;
         isLoading = true;
         submitBtn.textContent = 'Logining..';
         try {
             const password = document.getElementById('passkey-input').value;
             if (!password) throw 'passcode cannot be empty';
+            const isSecure = location.protocol === "https:" && window.isSecureContext;
 
-            const response = await fetch(`${location.origin}/login`, {
-                headers: { 'content-type': 'application/json' },
-                method: 'POST',
-                body: JSON.stringify({ password })
-            });
-            if (response.status !== 200) throw (await response.text());
+            if (!isSecure) {
+                console.warn('insecure protocol, enabling end to end encryption');
+                if (!encryptionInitPromise) {
+                    encryptionInitPromise =
+                        (async () => {
+                            const [serverPubKey] =
+                                await Promise.all([
+                                    fetchRequest('pub').then(r => r.text()),
+                                    import('/node_modules/tweetnacl-functional/nacl-fast.js'),
+                                    import('/e2e.js')
+                                ]);
+
+                            return { engine: initE2E(nacl), serverPubKey };
+                        })();
+
+                    encryptionInitPromise.catch((e) => {
+                        encryptionInitPromise = undefined;
+                        console.log('init err:', e);
+                    });
+                }
+
+                const { engine, serverPubKey } = await encryptionInitPromise;
+                const serverPubKeyUint8 = base64ToUint8(serverPubKey);
+
+                const { pair, encrypt, decrypt } = engine;
+
+                const data = encrypt(password, serverPubKeyUint8);
+
+                const responseData =
+                    await fetchRequest('elogin', { data, pub: uint8ToBase64(pair.publicKey) })
+                        .then(r => r.json());
+
+                const result = JSON.parse(decrypt(responseData, serverPubKeyUint8));
+                if (result.error) throw result.message;
+
+                localStorage.setItem('__TERM_ADMIN_PASSWORD', password);
+
+                location.href = '/';
+                return;
+            }
+
+            await fetchRequest('login', { password });
             location.href = '/';
             return;
         } catch (error) {
@@ -49,6 +100,12 @@
         }
         isLoading = false;
     };
+
+    document.getElementById('passkey-form').onsubmit = e => {
+        e.preventDefault();
+        onFormSubmitted();
+    };
+    submitBtn.onclick = onFormSubmitted;
 </script>
 
 </html>

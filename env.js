@@ -5,7 +5,8 @@ export const {
     HOST_NAME = 'localhost',
     DOMAIN_SUFFIX = 'com',
     NODE_ENV = 'development',
-    TERMINAL_SHELL = '/bin/bash'
+    TERMINAL_SHELL = '/bin/bash',
+    IP_NODE
 } = process.env;
 
 export const IS_DEV = NODE_ENV === 'development';
@@ -15,7 +16,12 @@ export const BASE_URL = IS_DEV ? `http://${HOST_NAME}:${PORT}` : `https://${HOST
 export const useRequestIpAssigner = (req, _, next) => {
     if (req.ip) {
         req.cip = req.ip;
-    } else req.cip = req.headers?.['cf-connecting-ip'] || '';
+    } else if (IP_NODE) {
+        req.cip = req.headers[IP_NODE];
+    }
+
+    if (!req.cip) req.cip = req.headers?.['cf-connecting-ip'] || '';
+
     if (req.headers) req.headers.cip = req.cip;
     next();
 };

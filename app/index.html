@@ -27,8 +27,17 @@
         getConnectingIndicator().onclick = e => {
             e.stopPropagation();
         };
+        let localPassword;
+
         const isSecure = location.protocol === "https:" && window.isSecureContext;
+
         if (!isSecure) {
+            localPassword = localStorage.getItem('__TERM_ADMIN_PASSWORD');
+            if (!localPassword) {
+                location.href = '/auth';
+                throw null;
+            }
+
             console.warn('insecure protocol, enabling end to end encryption');
             await Promise.all([
                 import('/node_modules/tweetnacl-functional/nacl-fast.js'),
@@ -38,31 +47,39 @@
 
         const { pair, encrypt, decrypt } = isSecure ? {} : initE2E(nacl);
 
-        const terminalRef = new Terminal({
-            cols: globalThis.TERMINAL_COL,
-            rows: globalThis.TERMINAL_ROW,
-            cursorBlink: true
-        });
+        const terminalRef =
+            new Terminal({
+                cols: globalThis.TERMINAL_COL,
+                rows: globalThis.TERMINAL_ROW,
+                cursorBlink: true
+            });
         terminalRef.open(document.getElementById('terminal'));
 
         globalThis.terminalRef = terminalRef;
 
         terminalRef.onData(async (arg1, arg2) => {
-            const data = isSecure ? arg1 : encrypt(arg1, await serverPubKey);
+            const data = isSecure ? arg1 : encrypt(JSON.stringify([arg1, localPassword]), await serverPubKey);
             terminalSocket.emit('write_server_terminal', data);
         });
 
         const wsPrefix = location.protocol === 'https:' ? 'wss' : 'ws';
 
         let serverPubKeyCallback;
-        let serverPubKey = !isSecure && new Promise(resolve => {
-            serverPubKeyCallback = resolve;
-        });
+        let serverPubKey =
+            !isSecure &&
+            new Promise(resolve => {
+                serverPubKeyCallback = resolve;
+            });
 
-        const terminalSocket = io(`${wsPrefix}://${origin.split('://')[1]}`, {
-            transports: ['websocket', 'polling', 'flashsocket'],
-            withCredentials: true,
-            ...isSecure ? undefined : { auth: { pubKey: uint8ToBase64(pair.publicKey) } }
+        const terminalSocket =
+            io(`${wsPrefix}://${origin.split('://')[1]}`, {
+                transports: ['websocket', 'polling', 'flashsocket'],
+                withCredentials: true,
+                ...isSecure ? undefined : { auth: { pubKey: uint8ToBase64(pair.publicKey) } }
+            });
+
+        terminalSocket.on('invalid_auth', function () {
+            location.href = '/auth';
         });
 
         terminalSocket.on('e2e_exchange', function (pubKey) {

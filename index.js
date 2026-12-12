@@ -7,14 +7,14 @@ import { BASE_URL, CORS_ORIGIN, IS_DEV, PORT, TERMINAL_PASSCODE, TERMINAL_SHELL,
 import { Server } from "socket.io";
 import { createServer } from 'http';
 import { spawn as EmulateTerminal } from 'node-pty';
-import './app/terminal-env.js';
 import { base64ToUint8, initE2E, uint8ToBase64 } from './app/e2e.js';
 import nacl from 'tweetnacl-functional';
+import './app/terminal-env.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const app_dir = join(__dirname, 'app');
 const LoginDDOS = {};
-const rateLimiter = { maxCalls: 3, millis: one_minute * 10 };
+const rateLimiter = { maxCalls: 5, millis: one_minute * 10 };
 const TerminalCleanupTimeout = one_hour * 6;
 
 const NO_CACHE_HEADER = {
@@ -30,6 +30,8 @@ app.use(useRequestIpAssigner);
 
 // handle login here
 app.use((req, res, next) => {
+    if (IS_DEV) console.log(req.url);
+
     const doNoCache = () => res.set(NO_CACHE_HEADER);
 
     if (req.path === '/robots.txt') {
@@ -48,47 +50,55 @@ app.use((req, res, next) => {
         return;
     }
 
-    if (req.url === '/login') {
+    if (req.path === '/login' || req.path === '/elogin') {
         doNoCache();
-        const ipAddress = req.cip;
-
-        const destroyDDOS = () => {
-            clearTimeout(LoginDDOS[ipAddress]?.timer);
-            if (LoginDDOS[ipAddress]) delete LoginDDOS[ipAddress];
-        }
+        const ipAddress = `${req.cip}`;
 
         if (LoginDDOS[ipAddress]) {
-            if (++LoginDDOS[ipAddress].calls > rateLimiter.maxCalls) {
+            if (++LoginDDOS[ipAddress] > rateLimiter.maxCalls) {
                 res.sendStatus(429);
                 return;
             }
         } else {
-            LoginDDOS[ipAddress] = {
-                calls: 1,
-                timer: setTimeout(destroyDDOS, rateLimiter.millis)
-            };
+            LoginDDOS[ipAddress] = 1;
+
+            setTimeout(() => {
+                if (LoginDDOS[ipAddress]) delete LoginDDOS[ipAddress];
+            }, rateLimiter.millis)
         }
 
-        if (req.body?.password === TERMINAL_PASSCODE) {
-            res.cookie('secure-key', TERMINAL_PASSCODE, {
-                httpOnly: true,  // Prevent JavaScript access to the cookie
-                secure: false,    // Send cookie only over HTTPS
-                sameSite: true, // Ensure the cookie is only sent for requests to the same site
-                maxAge: one_year
-            }).setHeader('Access-Control-Allow-Credentials', 'true')
-                .sendStatus(200);
-            destroyDDOS();
-        } else res.status(500).send('Incorrect passcode provided, please try again');
+        if (req.path === '/login') {
+            if (req.body?.password === TERMINAL_PASSCODE) {
+                res.cookie('secure-key', TERMINAL_PASSCODE, {
+                    httpOnly: true,  // Prevent JavaScript access to the cookie
+                    secure: false,    // Send cookie only over HTTPS
+                    sameSite: true, // Ensure the cookie is only sent for requests to the same site
+                    maxAge: one_year
+                }).setHeader('Access-Control-Allow-Credentials', 'true')
+                    .sendStatus(200);
+            } else res.status(500).send('Incorrect passcode provided, please try again');
+            return;
+        }
+
+        const { data, pub } = req.body;
+        const pubUint8 = base64ToUint8(pub);
+        const password = decrypt(data, pubUint8);
+        const responseData = {};
+
+        if (password === TERMINAL_PASSCODE) {
+            responseData.error = false;
+            responseData.message = 'Correct passcode provided, proceed with task';
+        } else {
+            responseData.error = true;
+            responseData.message = 'Incorrect passcode provided, please try again';
+        }
+
+        res.status(200).send(encrypt(JSON.stringify(responseData), pubUint8));
         return;
     }
 
-    const { 'secure-key': secureKey } = extractCookies(req);
-
-    if (secureKey !== TERMINAL_PASSCODE) {
-        doNoCache();
-        if (req.path === '/') {
-            res.redirect('/auth');
-        } else res.status(500).send('Unauthorized Access');
+    if (req.path === '/pub') {
+        res.status(200).send(uint8ToBase64(pair.publicKey));
         return;
     }
 
@@ -141,22 +151,19 @@ const { encrypt, decrypt, pair } = initE2E(nacl);
 
 io.on('connection', socket => {
     const { 'secure-key': secureKey } = extractCookies(socket.handshake);
+    let { pubKey } = socket.handshake.auth;
+    const isSecure = !pubKey;
 
-    if (secureKey !== TERMINAL_PASSCODE) {
+    if (isSecure && secureKey !== TERMINAL_PASSCODE) {
         console.error('unauthorized socket connection handshake', socket.handshake);
-        socket.disconnect();
+        socket.emit('invalid_auth');
+        setTimeout(() => {
+            socket.disconnect();
+        }, 1000);
         return;
     }
-    let { pubKey } = socket.handshake.auth;
-    // const isSecure = socket.handshake.secure;
 
     if (pubKey) pubKey = base64ToUint8(pubKey);
-
-    // if (!isSecure && !pubKey) {
-    //     console.error('e2e is required for insecure socket connection', socket.handshake);
-    //     socket.disconnect();
-    //     return;
-    // }
 
     clearTimeout(terminalKillTimer);
 
@@ -183,7 +190,16 @@ io.on('connection', socket => {
         });
 
     socket.on('write_server_terminal', data => {
-        terminal.write(pubKey ? decrypt(data, pubKey) : data);
+        if (pubKey) {
+            const [result, pass] = JSON.parse(decrypt(data, pubKey));
+
+            if (pass !== TERMINAL_PASSCODE) {
+                socket.emit('invalid_auth');
+                return;
+            }
+
+            terminal.write(result);
+        } else terminal.write(data);
     });
 
     socket.on('disconnect', () => {
@@ -215,6 +231,7 @@ function extractCookies(req) {
     const { cookie } = req.headers;
     return Object.fromEntries(
         (cookie || '').split('; ')
-            .map(c => c.split('=').map(decodeURIComponent))
+            .map(c => c.split('=')
+                .map(decodeURIComponent))
     );
 }
